@@ -1,0 +1,288 @@
+# n8n Visual Lab: a real n8n 3.4 deployment in queue mode, driven by a small API and a React UI.
+#
+#   postgres ─┐
+#   redis ────┼── n8n (main: editor, REST + Public API, webhooks, schedules)
+#             ├── n8n-worker-1 ── n8n-runners-1 (JS + Python task runners)
+#             └── n8n-worker-2 ── n8n-runners-2
+#   backend (Express) ── calls n8n's Public API and webhooks; also serves mock APIs the workflows call
+#   rixus-frontend (nginx) ── the UI, proxies /api/ to backend
+#
+# Secrets come from the git-ignored .env file next to this one (Compose reads it for ${…}
+# interpolation). Only the variables listed under `environment` reach a container.
+# Passwords and keys never get a fallback value here: ${VAR:?…} stops compose when .env lacks
+# them instead of starting with a value published in this repo. pipeline-run.sh generates them.
+#
+# Host ports are bound to 127.0.0.1 only. Docker publishes ports through its own iptables
+# rules, which bypass ufw, so a bare "3000:80" would serve the app on the server's public IP
+# and skip Cloudflare. The tunnel reaches rixus-frontend over tunnel-net instead.
+
+x-n8n-env: &n8n-env
+  # Database: Postgres, as recommended for production and required for queue mode
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: postgres
+  DB_POSTGRESDB_DATABASE: n8n
+  DB_POSTGRESDB_USER: n8n
+  DB_POSTGRESDB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+  # Queue mode: main enqueues executions in Redis (BullMQ), workers run them
+  EXECUTIONS_MODE: queue
+  QUEUE_BULL_REDIS_HOST: redis
+  QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+  QUEUE_HEALTH_CHECK_ACTIVE: "true"
+  # Every instance must share the key that encrypts credentials in the database
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
+  N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+  # Task runners in external mode: Code nodes run in the n8nio/runners sidecar, not in n8n
+  N8N_RUNNERS_MODE: external
+  N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?Set N8N_RUNNERS_AUTH_TOKEN in .env}
+  N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
+  N8N_RUNNERS_TASK_TIMEOUT: "10"
+  N8N_NATIVE_PYTHON_RUNNER: "true"
+  # URLs n8n prints for webhooks and resume links (the backend calls n8n inside Docker)
+  WEBHOOK_URL: http://n8n:5678/
+  N8N_PROXY_HOPS: "0"
+  GENERIC_TIMEZONE: UTC
+  TZ: UTC
+  # A sealed lab: no telemetry, update checks, templates or community packages
+  N8N_DIAGNOSTICS_ENABLED: "false"
+  N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+  N8N_TEMPLATES_ENABLED: "false"
+  N8N_PERSONALIZATION_ENABLED: "false"
+  N8N_COMMUNITY_PACKAGES_ENABLED: "false"
+  N8N_SECURE_COOKIE: "false"
+  # Keep the public lab's database small
+  EXECUTIONS_DATA_PRUNE: "true"
+  EXECUTIONS_DATA_MAX_AGE: "24"
+  EXECUTIONS_DATA_PRUNE_MAX_COUNT: "3000"
+  # Prometheus metrics on /metrics
+  N8N_METRICS: "true"
+  N8N_METRICS_INCLUDE_QUEUE_METRICS: "true"
+  N8N_LOG_LEVEL: info
+
+x-runner-env: &runner-env
+  N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?Set N8N_RUNNERS_AUTH_TOKEN in .env}
+  N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT: "15"
+  N8N_RUNNERS_MAX_CONCURRENCY: "5"
+  GENERIC_TIMEZONE: UTC
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    container_name: n8n-lab-postgres
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: n8n
+      POSTGRES_USER: n8n
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    volumes:
+      - n8n-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U n8n -d n8n"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 512m
+    networks:
+      - backend-net
+
+  redis:
+    image: redis:8.8.5-alpine
+    container_name: n8n-lab-redis
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --save '' --appendonly no"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 256m
+    networks:
+      - backend-net
+
+  # Main instance: editor UI, REST + Public API, webhook intake, schedules. In queue mode it
+  # puts each execution on the Redis queue and a worker runs it.
+  n8n:
+    image: n8nio/n8n:3.4.4
+    container_name: n8n-lab-n8n
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *n8n-env
+    # Editor for local poking only (log in with N8N_OWNER_EMAIL / N8N_OWNER_PASSWORD from .env)
+    ports:
+      - "127.0.0.1:5678:5678"
+    volumes:
+      - n8n-data:/home/node/.n8n
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz/readiness || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    mem_limit: 1g
+    networks:
+      - backend-net
+
+  n8n-worker-1:
+    hostname: n8n-worker-1
+    image: n8nio/n8n:3.4.4
+    container_name: n8n-lab-worker-1
+    command: ["worker", "--concurrency=5"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *n8n-env
+      QUEUE_HEALTH_CHECK_PORT: "5678"
+    volumes:
+      - n8n-data:/home/node/.n8n
+    depends_on:
+      n8n: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz/readiness || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+    mem_limit: 768m
+    networks:
+      - backend-net
+
+  n8n-worker-2:
+    hostname: n8n-worker-2
+    image: n8nio/n8n:3.4.4
+    container_name: n8n-lab-worker-2
+    command: ["worker", "--concurrency=5"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *n8n-env
+      QUEUE_HEALTH_CHECK_PORT: "5678"
+    volumes:
+      - n8n-data:/home/node/.n8n
+    depends_on:
+      n8n: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz/readiness || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+    mem_limit: 768m
+    networks:
+      - backend-net
+
+  # Task runner sidecars (n8nio/runners, same version as n8n). Each one connects to its
+  # worker's task broker on :5679 and runs that worker's Code nodes (JavaScript and Python).
+  n8n-runners-1:
+    hostname: n8n-runners-1
+    image: n8nio/runners:3.4.4
+    container_name: n8n-lab-runners-1
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *runner-env
+      N8N_RUNNERS_TASK_BROKER_URI: http://n8n-worker-1:5679
+    volumes:
+      - ./n8n/task-runners.json:/etc/n8n-task-runners.json:ro
+    depends_on:
+      n8n-worker-1: { condition: service_started }
+    mem_limit: 512m
+    networks:
+      - backend-net
+
+  n8n-runners-2:
+    hostname: n8n-runners-2
+    image: n8nio/runners:3.4.4
+    container_name: n8n-lab-runners-2
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *runner-env
+      N8N_RUNNERS_TASK_BROKER_URI: http://n8n-worker-2:5679
+    volumes:
+      - ./n8n/task-runners.json:/etc/n8n-task-runners.json:ro
+    depends_on:
+      n8n-worker-2: { condition: service_started }
+    mem_limit: 512m
+    networks:
+      - backend-net
+
+  # Runs one demo per n8n feature: creates and publishes lab workflows through the Public API,
+  # triggers them through webhooks, reads executions back. Also serves the mock HTTP APIs
+  # (and a scripted OpenAI-compatible model) that the workflows call.
+  backend:
+    build:
+      context: ./backend
+      target: runtime
+    container_name: n8n-lab-backend
+    environment:
+      PORT: "8000"
+      N8N_URL: http://n8n:5678
+      N8N_WORKER_URLS: http://n8n-worker-1:5678,http://n8n-worker-2:5678
+      BACKEND_INTERNAL_URL: http://backend:8000
+      N8N_OWNER_EMAIL: ${N8N_OWNER_EMAIL:?Set N8N_OWNER_EMAIL in .env}
+      N8N_OWNER_PASSWORD: ${N8N_OWNER_PASSWORD:?Set N8N_OWNER_PASSWORD in .env}
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      n8n: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    mem_limit: 256m
+    networks:
+      - default
+      - backend-net
+
+  # Production build served by nginx on :80. The container name and tunnel-net match the
+  # Cloudflare tunnel route (http://rixus-frontend:80), so pipeline-run.sh can publish it.
+  # Only this service joins tunnel-net.
+  frontend:
+    build:
+      context: ./frontend
+      target: runtime
+    container_name: rixus-frontend
+    ports:
+      - "127.0.0.1:3000:80"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+      - tunnel-net
+    depends_on:
+      - backend
+
+volumes:
+  n8n-postgres:
+  n8n-data:
+
+networks:
+  # n8n, its workers, runners, Postgres and Redis. internal: true gives them no route to the
+  # internet and keeps them unreachable from the public nginx container; the backend joins
+  # both this network and default.
+  backend-net:
+    internal: true
+  tunnel-net:
+    external: true
